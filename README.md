@@ -29,6 +29,7 @@
 - **能加进 Steam 库**：库里正常显示「运行中」，退出后自动收尾（含清掉 `steam_appid.txt`）。
 - **参数可控**：`--no-reshade` 在装了 ReShade 时关掉后期处理；`--dry-run` 只看不跑，`--no-popup` 给无人值守用。
 - **参数能传给游戏**：`EndfieldDirectLauncher.exe -force-d3d11` 这样写，游戏的开关就传进去了。
+- **能静音启动**：加 `--mute`，这一局的游戏没有声音，浏览器、语音、提示音都照旧。
 
 ## 快速开始
 
@@ -59,6 +60,7 @@ F:\Hypergryph Launcher\games\Arknights Endfield\
 | `--console` | 多开一个控制台窗口，逐步显示进度与错误。 |
 | `--game-dir <目录>` | 指定 `Endfield.exe` 所在目录，exe 不在游戏目录里时才需要。 |
 | `--no-reshade` | 本次启动不加载 ReShade 及其 DLSS 5 插件。装了 ReShade 又要跑画面识别自动化时才加。 |
+| `--mute` | 这一次启动的游戏静音，其它程序的声音不受影响。不带它启动时会把上一局留下的静音改回来。 |
 | `--env NAME=VALUE` | 给游戏进程加一条或改一条环境变量，可重复。 |
 | `--dry-run` | 只打印将要执行的命令行与环境变量，不启动游戏。 |
 | `--no-popup` | 出错不弹框，只写日志。给脚本与计划任务用。 |
@@ -89,6 +91,39 @@ F:\Hypergryph Launcher\games\Arknights Endfield\
 
 只想关掉 ReShade 里的某几个插件、而保留 ReShade 本身，得去改 `ReShade.ini` 的 `[ADDON]` 段。
 那个文件 ReShade 退出时会重写，所以本工具不代写。
+
+**`--mute`**
+
+这一次启动的游戏没有声音，别的声音不受影响。
+
+它不给游戏传任何开关。游戏起来之后，本工具在 Windows 的音频会话里找出属于这个游戏进程的那一条
+（就是「音量合成器」里显示游戏名的那一行），把它设成静音，并且在游戏重新创建会话时再设一次——
+换输出设备、插拔耳机、切默认播放设备都会让 Windows 重建会话，静音不会跟着走。
+
+Windows 会按程序记住这个静音，所以它会留到下一局：不带 `--mute` 启动时，本工具在第一眼看到游戏的
+音频会话时把它改回不静音。带这个参数就静音、不带就有声音，每局按参数算。
+
+所以：
+
+- 只有游戏静音：浏览器、语音、系统提示音照旧；
+- 不写文件、不改系统设置、不改游戏文件；
+- 代价是：不带 `--mute` 启动时，音量合成器里这一行的手动静音也会被一起关掉；
+- 只认**默认播放设备**。游戏输出到非默认设备（比如另一块声卡、虚拟声卡）时，这一条管不到。
+
+音频会话是游戏跑起来一两秒之后才出现的，日志里能看到这两行：
+
+```text
+mute      : requested; the game's audio is muted as soon as it opens a session
+mute      : muted 1 audio session(s) of pid 12345
+```
+
+只有第一行、没有第二行，说明这个 pid 一直没开出音频会话：游戏没走到出声那一步，或者声音走的是非默认设备。
+
+不带 `--mute`、而上一局静音过，日志里会是这一行：
+
+```text
+mute      : unmuted 1 audio session(s) of pid 12345 that an earlier --mute had left silent
+```
 
 **`--env NAME=VALUE`**
 

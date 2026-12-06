@@ -43,6 +43,9 @@ use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------- launch parameters
 
@@ -726,6 +729,302 @@ fn start_game(
     Ok(Child { process: info.hProcess, pid: info.dwProcessId })
 }
 
+// ---------------------------------------------------------------- audio session mute
+
+/// One GUID in the layout COM expects. Written out by hand because this tool has no
+/// dependencies.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xBCDE_0395,
+    data2: 0xE52F,
+    data3: 0x467C,
+    data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+};
+const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID {
+    data1: 0xA956_64D2,
+    data2: 0x9614,
+    data3: 0x4F35,
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+const IID_IAUDIO_SESSION_MANAGER2: GUID = GUID {
+    data1: 0x77AA_99A0,
+    data2: 0x1BD6,
+    data3: 0x484F,
+    data4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
+};
+const IID_IAUDIO_SESSION_CONTROL2: GUID = GUID {
+    data1: 0xBFB7_FF88,
+    data2: 0x7239,
+    data3: 0x4FC9,
+    data4: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D],
+};
+const IID_ISIMPLE_AUDIO_VOLUME: GUID = GUID {
+    data1: 0x87CE_5498,
+    data2: 0x68D6,
+    data3: 0x44E5,
+    data4: [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8],
+};
+
+type HRESULT = i32;
+
+const COINIT_MULTITHREADED: u32 = 0x0000_0000;
+const CLSCTX_ALL: u32 = 0x0000_0017;
+const E_RENDER: i32 = 0;
+const E_CONSOLE: i32 = 0;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> HRESULT;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const GUID,
+        pUnkOuter: *mut c_void,
+        dwClsContext: u32,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+/// A COM interface pointer that releases itself: raw vtables leak on every early return, and
+/// the walk below has half a dozen of them.
+struct Com(*mut c_void);
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            // IUnknown::Release is vtable slot 2 in every interface declared here.
+            let release: extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(com_method(self.0, 2));
+            release(self.0);
+        }
+    }
+}
+
+impl Com {
+    fn ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// The function at `index` in an interface's vtable, ready to be transmuted to its real
+/// signature. Slots 0..=2 are always `QueryInterface` / `AddRef` / `Release`.
+unsafe fn com_method(object: *mut c_void, index: usize) -> *const c_void {
+    let table = *(object as *const *const *const c_void);
+    *table.add(index)
+}
+
+unsafe fn com_query_interface(object: *mut c_void, iid: &GUID, out: *mut *mut c_void) -> HRESULT {
+    let query: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(com_method(object, 0));
+    query(object, iid, out)
+}
+
+/// Put every audio session owned by `pid` on the default playback device into `desired` state.
+///
+/// Returns how many sessions belonged to `pid` and how many of them actually had to be changed.
+/// Sessions owned by other processes are left alone — this is about the game, not the machine.
+fn set_game_mute(pid: u32, desired: bool) -> Result<(usize, usize), String> {
+    unsafe {
+        let mut enumerator: *mut c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        if hr < 0 || enumerator.is_null() {
+            return Err(format!("CoCreateInstance(MMDeviceEnumerator) failed: 0x{hr:08X}"));
+        }
+        let enumerator = Com(enumerator);
+
+        // IMMDeviceEnumerator slot 4: GetDefaultAudioEndpoint(EDataFlow, ERole, IMMDevice**).
+        let get_endpoint: extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(com_method(enumerator.ptr(), 4));
+        let mut device: *mut c_void = null_mut();
+        let hr = get_endpoint(enumerator.ptr(), E_RENDER, E_CONSOLE, &mut device);
+        if hr < 0 || device.is_null() {
+            return Err(format!("no playback device to look at: 0x{hr:08X}"));
+        }
+        let device = Com(device);
+
+        // IMMDevice slot 3: Activate(REFIID, DWORD clsctx, PROPVARIANT*, void**).
+        let activate: extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(com_method(device.ptr(), 3));
+        let mut manager: *mut c_void = null_mut();
+        let hr = activate(
+            device.ptr(),
+            &IID_IAUDIO_SESSION_MANAGER2,
+            CLSCTX_ALL,
+            null_mut(),
+            &mut manager,
+        );
+        if hr < 0 || manager.is_null() {
+            return Err(format!("device has no session manager: 0x{hr:08X}"));
+        }
+        let manager = Com(manager);
+
+        // IAudioSessionManager2 slot 5: GetSessionEnumerator(IAudioSessionEnumerator**).
+        let get_enumerator: extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(com_method(manager.ptr(), 5));
+        let mut sessions: *mut c_void = null_mut();
+        let hr = get_enumerator(manager.ptr(), &mut sessions);
+        if hr < 0 || sessions.is_null() {
+            return Err(format!("could not enumerate audio sessions: 0x{hr:08X}"));
+        }
+        let sessions = Com(sessions);
+
+        // IAudioSessionEnumerator slot 3: GetCount(int*), slot 4: GetSession(int, control**).
+        let get_count: extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+            std::mem::transmute(com_method(sessions.ptr(), 3));
+        let mut count = 0i32;
+        let hr = get_count(sessions.ptr(), &mut count);
+        if hr < 0 {
+            return Err(format!("could not count audio sessions: 0x{hr:08X}"));
+        }
+        let get_session: extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(com_method(sessions.ptr(), 4));
+
+        let mut matched = 0usize;
+        let mut changed = 0usize;
+        for index in 0..count {
+            let mut control: *mut c_void = null_mut();
+            if get_session(sessions.ptr(), index, &mut control) < 0 || control.is_null() {
+                continue;
+            }
+            let control = Com(control);
+
+            // IAudioSessionControl2 slot 14: GetProcessId(DWORD*). The pid lives on the extended
+            // interface only; IAudioSessionControl alone cannot say whose session this is.
+            let mut control2: *mut c_void = null_mut();
+            if com_query_interface(control.ptr(), &IID_IAUDIO_SESSION_CONTROL2, &mut control2) < 0
+                || control2.is_null()
+            {
+                continue;
+            }
+            let control2 = Com(control2);
+            let get_process_id: extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                std::mem::transmute(com_method(control2.ptr(), 14));
+            let mut session_pid = 0u32;
+            if get_process_id(control2.ptr(), &mut session_pid) < 0 || session_pid != pid {
+                continue;
+            }
+
+            let mut volume: *mut c_void = null_mut();
+            if com_query_interface(control.ptr(), &IID_ISIMPLE_AUDIO_VOLUME, &mut volume) < 0
+                || volume.is_null()
+            {
+                continue;
+            }
+            let volume = Com(volume);
+
+            // ISimpleAudioVolume slot 5: SetMute(BOOL, LPCGUID), slot 6: GetMute(BOOL*).
+            let get_mute: extern "system" fn(*mut c_void, *mut BOOL) -> HRESULT =
+                std::mem::transmute(com_method(volume.ptr(), 6));
+            let set_mute: extern "system" fn(*mut c_void, BOOL, *const GUID) -> HRESULT =
+                std::mem::transmute(com_method(volume.ptr(), 5));
+
+            matched += 1;
+            // Read first: the watcher polls for the whole session, and re-issuing SetMute every
+            // few seconds for hours is work on a value that is already what we want it to be.
+            let mut already = 0i32;
+            if get_mute(volume.ptr(), &mut already) >= 0 && (already != 0) == desired {
+                continue;
+            }
+            let wanted: BOOL = if desired { 1 } else { 0 };
+            if set_mute(volume.ptr(), wanted, null_mut()) >= 0 {
+                changed += 1;
+            }
+        }
+        Ok((matched, changed))
+    }
+}
+
+/// `--mute` cannot be one call at launch: the game's session does not exist yet (Unity opens the
+/// device seconds later) and Windows recreates it whenever the output device changes, so the mute
+/// has to be re-applied for as long as the game runs.
+///
+/// A run without `--mute` needs one write too. Windows keeps the last audio state per program, so
+/// a mute left behind by an earlier `--mute` run would make every later launch silent with no
+/// obvious way back; one look at the game's session and the sound is restored.
+struct AudioWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AudioWatch {
+    /// Stop watching and wait for the thread, so its closing line lands before the exit line.
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn start_audio_watch(pid: u32, desired_mute: bool) -> AudioWatch {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
+        let mut seen = false;
+        let mut reported_errors = 0u32;
+        while !flag.load(Ordering::Relaxed) {
+            match set_game_mute(pid, desired_mute) {
+                Ok((0, _)) => {}
+                Ok((matched, changed)) => {
+                    if !seen {
+                        seen = true;
+                        if desired_mute {
+                            log(&format!("mute      : muted {matched} audio session(s) of pid {pid}"));
+                        } else if changed > 0 {
+                            log(&format!(
+                                "mute      : unmuted {changed} audio session(s) of pid {pid} \
+                                 that an earlier --mute had left silent"
+                            ));
+                        } else {
+                            log(&format!("mute      : pid {pid} was not muted; nothing to restore"));
+                        }
+                    }
+                    // With --mute the mute is kept for the whole session; without it a single
+                    // look is enough, and the user stays free to mute the game by hand.
+                    if !desired_mute {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    // Three lines are enough to diagnose a machine-wide problem; a loop that kept
+                    // failing would otherwise fill the log for the whole session.
+                    if reported_errors < 3 {
+                        log(&format!("mute      : {error}"));
+                        reported_errors += 1;
+                    }
+                }
+            }
+            // Fast while the session is still missing (it appears within a couple of seconds of
+            // launch), lazy afterwards, when the only job left is noticing a recreated session.
+            let seconds = if seen { 5 } else { 1 };
+            std::thread::sleep(Duration::from_secs(seconds));
+        }
+        if !seen {
+            log(&format!("mute      : pid {pid} never exposed an audio session; nothing changed"));
+        }
+        unsafe { CoUninitialize() };
+    });
+    AudioWatch { stop, thread: Some(thread) }
+}
+
 // ---------------------------------------------------------------- steam app id hint
 
 /// Delete the Steam app-id hint the game leaves in its own directory.
@@ -836,6 +1135,11 @@ Options:
                             and VK_LOADER_LAYERS_DISABLE=VK_LAYER_reshade in the game's
                             environment, so ReShade and anything loaded through it (DLSS 5
                             add-ons) never load in this run
+  --mute                    silence the game for this run: once Endfield.exe owns an audio
+                            session its volume is muted through WASAPI, and it is muted again
+                            if that session is recreated. Windows keeps that state per
+                            program, so a launch without --mute undoes a mute an earlier run
+                            left behind; other programs keep their sound throughout
   --env NAME=VALUE          add or replace one variable in the game's environment (repeatable)
   --dry-run                 report the command line and environment, start nothing
   --no-popup                never open a message box; write errors to the log file only
@@ -890,6 +1194,9 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let env_overrides = collect_env_overrides(args)?;
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    // Ours, not the game's: forwarded_args drops every double-dash switch, so this one never
+    // reaches Endfield.exe.
+    let mute = args.iter().any(|a| a == "--mute");
     // The game's own switches ride along: a renderer switch such as `-force-d3d11` is not this
     // tool's to interpret, and dropping it silently would make the option look broken.
     let game_args = {
@@ -904,6 +1211,9 @@ fn run(args: &[String]) -> Result<(), String> {
     for (name, value) in &env_overrides {
         log(&format!("env override: {name}={value}"));
     }
+    if mute {
+        log("mute      : requested; the game's audio is muted as soon as it opens a session");
+    }
     if dry_run {
         log(&format!(
             "dry run   : would start \"{}\" {}",
@@ -914,6 +1224,14 @@ fn run(args: &[String]) -> Result<(), String> {
         log(&format!(
             "dry run   : {} overridden variable(s) in the game process environment",
             env_overrides.len()
+        ));
+        log(&format!(
+            "dry run   : would mute the game's audio session: {}",
+            if mute {
+                "yes"
+            } else {
+                "no (--mute was not given; a mute left by an earlier run would be undone)"
+            }
         ));
         return Ok(());
     }
@@ -950,6 +1268,11 @@ fn run(args: &[String]) -> Result<(), String> {
     };
     kill_placeholder_with_us(parent.process);
 
+    // Started only now, after the game process exists: the session cannot be found before its
+    // owner does. With --mute it keeps the mute applied for as long as the game runs; without, it
+    // undoes a mute Windows kept from an earlier run and then stops.
+    let audio_watch = start_audio_watch(game.pid, mute);
+
     log(&format!(
         "waiting for Endfield.exe (pid {}) to exit; the suspended parent stays alive so the \
          launch check sees games.exe",
@@ -958,6 +1281,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut exit_code = 0u32;
     let wait_result = unsafe { WaitForSingleObject(game.process, INFINITE) };
     let exit_code_read = unsafe { GetExitCodeProcess(game.process, &mut exit_code) } != 0;
+    // Joined before the exit line is written, so the log reads in the order things happened.
+    audio_watch.stop();
     unsafe {
         // Nothing of that binary ever ran; drop the placeholder once the game is gone.
         TerminateProcess(parent.process, 0);
@@ -1057,6 +1382,35 @@ mod tests {
         assert_eq!(overrides.len(), 2);
         assert_eq!(value_of(&overrides, RESHADE_DISABLE_ENV), Some("1"));
         assert_eq!(value_of(&overrides, VK_LOADER_LAYERS_DISABLE_ENV), Some(RESHADE_LAYER_NAME));
+    }
+
+    #[test]
+    fn mute_is_ours_and_never_reaches_the_game() {
+        assert_eq!(forwarded_args(&args(&["--mute"])), "");
+        assert_eq!(forwarded_args(&args(&["--mute", "-force-d3d11"])), "-force-d3d11");
+    }
+
+    #[test]
+    fn help_documents_mute() {
+        assert!(help_text().contains("--mute"), "help lost --mute");
+    }
+
+    #[test]
+    fn docs_say_a_launch_without_mute_gives_the_sound_back() {
+        let help = help_text();
+        assert!(
+            help.contains("a launch without --mute undoes"),
+            "help no longer explains how a leftover mute is cleared"
+        );
+        let readme = include_str!("../README.md");
+        assert!(
+            readme.contains("an earlier --mute had left silent"),
+            "README lost the log line for a restored mute"
+        );
+        assert!(
+            readme.contains("每局按参数算"),
+            "README no longer states the per-run rule"
+        );
     }
 
     #[test]
